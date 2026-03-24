@@ -1,0 +1,56 @@
+# Morning Report — {{ project }}
+## {{ date }}
+
+## 한 줄 요약
+{% if cycles %}
+{% set last = cycles[-1] %}
+{{ last.get('focus', 'Research session completed') }} — {{ last.get('decision', 'N/A') }}
+{% else %}
+No cycles completed this session.
+{% endif %}
+
+## 밤새 한 일
+
+| Cycle | Focus | Changes | Metrics | Decision |
+|-------|-------|---------|---------|----------|
+{% for c in cycles %}
+| {{ "%02d" % c.num }} | {{ c.get('focus', '')[:40] }} | {{ (c.get('analysis', {}).get('summary', '') or '')[:40] }} | {{ c.get('metrics_str', '') }} | {{ c.get('decision', '') }} |
+{% endfor %}
+
+## Baseline → 현재
+{% if baseline_metrics and final_metrics %}
+| Metric | Baseline | Final | Delta |
+|--------|----------|-------|-------|
+{% set b_solved = baseline_metrics.get('solved', '?') %}
+{% set f_solved = final_metrics.get('solved', '?') %}
+| solved | {{ b_solved }} | {{ f_solved }} | {% if b_solved != '?' and f_solved != '?' %}{{ f_solved - b_solved }}{% else %}?{% endif %} |
+{% else %}
+No metric comparison available.
+{% endif %}
+
+## 주요 발견
+
+{% if findings %}
+{% for finding in findings %}
+- {{ finding }}
+{% endfor %}
+{% else %}
+No notable findings recorded.
+{% endif %}
+
+## 코드 변경 요약
+
+{% for c in cycles %}
+{% set changes = c.get('decision', {}) %}
+**Cycle {{ "%02d" % c.num }}**: {{ c.get('focus', '') }}
+{% endfor %}
+
+## 다음 session 제안
+
+{% for i, suggestion in enumerate(next_suggestions) %}
+{{ i+1 }}. {{ suggestion }}
+{% endfor %}
+{% if not next_suggestions %}
+1. Review failure cases and update program.md hypotheses
+2. Consider alternative approaches based on failure patterns
+{% endif %}

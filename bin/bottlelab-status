@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""bottlelab-status: Get current research session status."""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Get BottleLab research session status")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Output as JSON")
+    parser.add_argument("--lessons", action="store_true", help="Include recent lessons summary")
+    args = parser.parse_args()
+
+    project_dir = Path(args.project).expanduser().resolve()
+    sessions_dir = project_dir / "sessions"
+    current_link = sessions_dir / "current"
+
+    if not current_link.exists():
+        result = {"session": None, "cycle_count": 0, "last_decision": None,
+                  "elapsed_hours": 0, "metrics": [], "lessons": [],
+                  "message": "No active session. Run bottlelab-init first."}
+        if args.json_output:
+            print(json.dumps(result))
+        else:
+            print("No active session. Run bottlelab-init first.")
+        return
+
+    # Resolve current session
+    if current_link.is_symlink():
+        session_date = os.readlink(current_link)
+    else:
+        session_date = current_link.name
+
+    session_dir = sessions_dir / session_date
+
+    # Find all cycles
+    cycle_dirs = sorted(session_dir.glob("cycle_*"))
+    cycle_count = len(cycle_dirs)
+
+    # Read cycle data
+    metrics = []
+    last_decision = None
+    first_mtime = None
+    consecutive_no_improve = 0
+    prev_metric = None
+
+    for cycle_dir in cycle_dirs:
+        # Get mtime for elapsed calculation
+        mtime = cycle_dir.stat().st_mtime
+        if first_mtime is None:
+            first_mtime = mtime
+
+        # Read decision
+        decision_file = cycle_dir / "decision.json"
+        decision_data = {}
+        if decision_file.exists():
+            try:
+                decision_data = json.loads(decision_file.read_text())
+                last_decision = decision_data.get("decision")
+            except (json.JSONDecodeError, OSError):
+                pass
+
+        # Read metrics from analysis
+        analysis_file = cycle_dir / "analysis.json"
+        if analysis_file.exists():
+            try:
+                analysis_data = json.loads(analysis_file.read_text())
+                om = analysis_data.get("overall_metrics", {})
+                solved = om.get("solved")
+                total = om.get("total")
+                rate = om.get("rate") or om.get("success_rate")
+                cycle_metric = {"cycle": int(cycle_dir.name.split("_")[1]),
+                                "solved": solved, "total": total, "rate": rate,
+                                "decision": last_decision}
+                metrics.append(cycle_metric)
+
+                # Track consecutive no-improve
+                if solved is not None and prev_metric is not None:
+                    if solved <= prev_metric:
+                        consecutive_no_improve += 1
+                    else:
+                        consecutive_no_improve = 0
+                prev_metric = solved
+            except (json.JSONDecodeError, OSError):
+                pass
+
+    # Calculate elapsed hours
+    if first_mtime:
+        elapsed_hours = (datetime.now().timestamp() - first_mtime) / 3600
+    else:
+        elapsed_hours = 0.0
+
+    # Load lessons if requested
+    lessons_summary = []
+    if args.lessons:
+        lessons_file = project_dir / "lessons" / "lessons.jsonl"
+        if lessons_file.exists():
+            try:
+                with open(lessons_file) as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                rec = json.loads(line)
+                                lessons_summary.append({
+                                    "session": rec.get("session"),
+                                    "cycle": rec.get("cycle"),
+                                    "summary": rec.get("summary", "")[:100],
+                                    "decision": rec.get("decision"),
+                                    "category": rec.get("category"),
+                                    "metric_delta": rec.get("metric_delta", 0),
+                                })
+                            except json.JSONDecodeError:
+                                pass
+            except OSError:
+                pass
+
+    result = {
+        "session": session_date,
+        "cycle_count": cycle_count,
+        "last_decision": last_decision,
+        "elapsed_hours": round(elapsed_hours, 2),
+        "metrics": metrics,
+        "lessons": lessons_summary,
+        "consecutive_no_improve": consecutive_no_improve,
+    }
+
+    if args.json_output:
+        print(json.dumps(result))
+    else:
+        # Human-readable output
+        print(f"Session: {session_date}")
+        print(f"Cycles completed: {cycle_count}")
+        print(f"Last decision: {last_decision or 'N/A'}")
+        print(f"Elapsed: {elapsed_hours:.1f}h")
+        if metrics:
+            last = metrics[-1]
+            print(f"Latest metrics: solved={last.get('solved')}, total={last.get('total')}, rate={last.get('rate')}")
+        if consecutive_no_improve > 0:
+            print(f"⚠️  Consecutive cycles with no improvement: {consecutive_no_improve}")
+        if args.lessons and lessons_summary:
+            print(f"\nRecent lessons ({len(lessons_summary)}):")
+            for l in lessons_summary[-5:]:
+                print(f"  [{l['category']}] {l['summary'][:80]}")
+
+
+if __name__ == "__main__":
+    main()

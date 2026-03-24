@@ -1,0 +1,31 @@
+# Plan — Cycle {{ cycle:02d }}
+**Session:** {{ session }} | **Timestamp:** {{ timestamp }}
+
+## Target Problem
+{{ target_problem }}
+
+## Approach
+{{ approach }}
+
+## Files to Modify
+{% for f in files_to_modify %}
+- `{{ f }}`
+{% endfor %}
+
+## Changes Description
+{{ changes_description }}
+
+## Expected Impact
+{{ expected_impact | default('Not specified') }}
+
+{% if needs_literature %}
+## Literature Search Required
+**Query:** {{ literature_query }}
+{% endif %}
+
+{% if references_consulted %}
+## References Consulted
+{% for ref in references_consulted %}
+- {{ ref }}
+{% endfor %}
+{% endif %}

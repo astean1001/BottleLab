@@ -1,0 +1,51 @@
+# Analysis Report — Cycle {{ cycle:02d }}
+**Session:** {{ session }} | **Timestamp:** {{ timestamp }}
+
+## Overall Metrics
+{% if overall_metrics %}
+| Metric | Value |
+|--------|-------|
+{% for k, v in overall_metrics.items() %}| {{ k }} | {{ v }} |
+{% endfor %}
+{% else %}
+No metrics recorded.
+{% endif %}
+
+## Summary
+{{ summary }}
+
+## Failure Patterns
+{% if failure_patterns %}
+{% for pattern in failure_patterns %}
+- {{ pattern }}
+{% endfor %}
+{% else %}
+No failure patterns identified.
+{% endif %}
+
+## Failure Cases
+{% if failure_cases %}
+| Case ID | Expected | Actual | Category |
+|---------|----------|--------|----------|
+{% for case in failure_cases[:20] %}| {{ case.get('case_id', '') }} | {{ case.get('expected', '')[:40] }} | {{ case.get('actual', '')[:40] }} | {{ case.get('category', '') }} |
+{% endfor %}
+{% if failure_cases|length > 20 %}
+... and {{ failure_cases|length - 20 }} more.
+{% endif %}
+{% else %}
+No failure cases recorded.
+{% endif %}
+
+## Comparison vs Baseline
+{% if comparison_vs_baseline %}
+```json
+{{ comparison_vs_baseline | tojson(indent=2) }}
+```
+{% endif %}
+
+## Comparison vs Previous Cycle
+{% if comparison_vs_previous %}
+```json
+{{ comparison_vs_previous | tojson(indent=2) }}
+```
+{% endif %}

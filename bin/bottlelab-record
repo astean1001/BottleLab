@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""bottlelab-record: Record a research cycle result to the knowledge base."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    from jinja2 import Environment, FileSystemLoader
+    HAS_JINJA2 = True
+except ImportError:
+    HAS_JINJA2 = False
+
+
+SKILL_DIR = Path(__file__).parent.parent
+
+
+def parse_json_arg(value: str) -> dict:
+    """Parse a JSON string or @filepath into a dict."""
+    if value.startswith("@"):
+        filepath = value[1:]
+        with open(filepath) as f:
+            return json.load(f)
+    return json.loads(value)
+
+
+def render_template(template_name: str, context: dict) -> str:
+    if not HAS_JINJA2:
+        # Fallback: simple JSON dump
+        return f"# {template_name}\n\n```json\n{json.dumps(context, indent=2)}\n```\n"
+    templates_dir = SKILL_DIR / "templates"
+    env = Environment(loader=FileSystemLoader(str(templates_dir)))
+    try:
+        tmpl = env.get_template(template_name)
+        return tmpl.render(**context)
+    except Exception as e:
+        print(f"Warning: template error for {template_name}: {e}", file=sys.stderr)
+        return f"# {template_name}\n\n```json\n{json.dumps(context, indent=2)}\n```\n"
+
+
+def extract_lesson(session: str, cycle: int, run_result: dict, analysis: dict, decision: dict) -> dict:
+    """Extract a lesson record from cycle data."""
+    decision_val = decision.get("decision", "unknown")
+
+    # Determine category
+    run_ok = not run_result.get("error") and not run_result.get("run_failed")
+    category = "approach" if run_ok else "experiment"
+
+    # Extract metric delta
+    metric_delta = 0.0
+    metrics = analysis.get("overall_metrics", {})
+    prev = metrics.get("comparison_vs_previous", {})
+    if isinstance(prev, dict):
+        delta = prev.get("delta") or prev.get("improvement") or prev.get("metric_delta")
+        if delta is not None:
+            try:
+                metric_delta = float(delta)
+            except (TypeError, ValueError):
+                pass
+
+    # Build summary from reasoning
+    reasoning = decision.get("reasoning", "")
+    summary = reasoning[:200] if reasoning else analysis.get("summary", "")[:200]
+
+    # Tags from failure patterns
+    patterns = analysis.get("failure_patterns", [])
+    tags = [p.replace(" ", "-").lower()[:30] for p in patterns[:5]]
+
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "session": session,
+        "cycle": cycle,
+        "category": category,
+        "summary": summary,
+        "decision": decision_val,
+        "metric_delta": metric_delta,
+        "tags": tags,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Record a BottleLab research cycle")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--session", required=True)
+    parser.add_argument("--cycle", required=True, type=int)
+    parser.add_argument("--run-result", required=True)
+    parser.add_argument("--analysis", required=True)
+    parser.add_argument("--decision", required=True)
+    parser.add_argument("--changes", required=True)
+    args = parser.parse_args()
+
+    project_dir = Path(args.project).expanduser().resolve()
+    session = args.session
+    cycle = args.cycle
+
+    # Parse JSON args
+    try:
+        run_result = parse_json_arg(args.run_result)
+        analysis = parse_json_arg(args.analysis)
+        decision = parse_json_arg(args.decision)
+        changes = parse_json_arg(args.changes)
+    except (json.JSONDecodeError, OSError) as e:
+        print(json.dumps({"recorded": False, "error": f"JSON parse error: {e}", "status": "INCOMPLETE"}))
+        sys.exit(1)
+
+    # Validate required fields
+    missing = []
+    if "summary" not in analysis:
+        missing.append("analysis.summary")
+    if "failure_cases" not in analysis:
+        missing.append("analysis.failure_cases")
+    if "decision" not in decision:
+        missing.append("decision.decision")
+    if "reasoning" not in decision:
+        missing.append("decision.reasoning")
+
+    if missing:
+        print(json.dumps({
+            "recorded": False,
+            "error": f"Missing required fields: {', '.join(missing)}",
+            "status": "INCOMPLETE"
+        }))
+        sys.exit(1)
+
+    # Create cycle directory
+    cycle_dir = project_dir / "sessions" / session / f"cycle_{cycle:02d}"
+    cycle_dir.mkdir(parents=True, exist_ok=True)
+    (cycle_dir / "artifacts").mkdir(exist_ok=True)
+
+    timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    base_ctx = {"session": session, "cycle": cycle, "timestamp": timestamp}
+
+    # Render and write Markdown files
+    (cycle_dir / "analysis.md").write_text(
+        render_template("analysis.md.j2", {**base_ctx, **analysis})
+    )
+    (cycle_dir / "decision.md").write_text(
+        render_template("decision.md.j2", {**base_ctx, **decision})
+    )
+    (cycle_dir / "changes.md").write_text(
+        render_template("changes.md.j2", {**base_ctx, **changes})
+    )
+
+    # Write raw JSON files too
+    (cycle_dir / "run_result.json").write_text(json.dumps(run_result, indent=2))
+    (cycle_dir / "analysis.json").write_text(json.dumps(analysis, indent=2))
+    (cycle_dir / "decision.json").write_text(json.dumps(decision, indent=2))
+
+    # Update status.md
+    status_file = project_dir / "sessions" / session / "status.md"
+    status_lines = []
+    if status_file.exists():
+        status_lines = status_file.read_text().splitlines()
+        # Remove existing cycle entry if present
+        status_lines = [l for l in status_lines if not l.startswith(f"| {cycle:02d} |")]
+    else:
+        status_lines = [
+            f"# Session {session} Status\n",
+            "| Cycle | Decision | Summary | Timestamp |",
+            "|-------|----------|---------|-----------|",
+        ]
+
+    metrics_str = json.dumps(analysis.get("overall_metrics", {}))[:60]
+    status_lines.append(
+        f"| {cycle:02d} | {decision['decision']} | {analysis['summary'][:60]} | {timestamp[:19]} |"
+    )
+    status_file.write_text("\n".join(status_lines) + "\n")
+
+    # Update checkpoint
+    checkpoint_file = project_dir / "sessions" / session / "checkpoint.json"
+    with open(checkpoint_file, "w") as f:
+        json.dump({
+            "cycle": cycle,
+            "last_completed_step": "record",
+            "timestamp": timestamp
+        }, f, indent=2)
+
+    # Extract and save lesson
+    lesson = extract_lesson(session, cycle, run_result, analysis, decision)
+    lessons_dir = project_dir / "lessons"
+    lessons_dir.mkdir(exist_ok=True)
+    lessons_file = lessons_dir / "lessons.jsonl"
+    with open(lessons_file, "a") as f:
+        f.write(json.dumps(lesson) + "\n")
+
+    # Git commit (best-effort)
+    try:
+        git_msg = f"[bottlelab] session {session} cycle {cycle:02d} — {decision['decision']}"
+        subprocess.run(
+            ["git", "add", "-A"],
+            cwd=project_dir, capture_output=True, timeout=30
+        )
+        subprocess.run(
+            ["git", "commit", "-m", git_msg],
+            cwd=project_dir, capture_output=True, timeout=30
+        )
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"Warning: git commit failed: {e}", file=sys.stderr)
+
+    result = {
+        "recorded": True,
+        "cycle": cycle,
+        "lesson_extracted": True,
+        "lesson": lesson,
+    }
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

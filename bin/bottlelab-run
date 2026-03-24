@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""bottlelab-run: Main nightly research loop orchestrator (replaces Lobster workflows)."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+SKILL_DIR = Path(__file__).parent.parent
+PROMPTS_DIR = SKILL_DIR / "prompts"
+
+
+# ---------------------------------------------------------------------------
+# Claude helpers
+# ---------------------------------------------------------------------------
+
+def call_claude_json(prompt: str, cwd: str = None, dry_run: bool = False,
+                     mock_data: dict = None) -> dict:
+    """Call claude --print and extract JSON from the response."""
+    if dry_run:
+        print("[DRY RUN] Would call claude for JSON", file=sys.stderr)
+        return mock_data or {}
+
+    cmd = ["claude", "--permission-mode", "bypassPermissions", "--print", prompt]
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True,
+            cwd=cwd or os.getcwd(), timeout=300
+        )
+        output = result.stdout
+        if result.returncode != 0:
+            print(f"Claude stderr: {result.stderr[:500]}", file=sys.stderr)
+
+        # Try to extract JSON from markdown code fences
+        match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", output, re.DOTALL)
+        if match:
+            return json.loads(match.group(1))
+        # Try raw JSON (largest {...} block)
+        match = re.search(r"\{.*\}", output, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise ValueError(f"No JSON found in output: {output[:300]}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Claude call timed out after 5 minutes")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"JSON parse error: {e}")
+
+
+def call_claude_implement(prompt: str, project_dir: str, dry_run: bool = False) -> str:
+    """Call claude for the implement phase. Returns raw output."""
+    if dry_run:
+        print("[DRY RUN] Would call claude for IMPLEMENT", file=sys.stderr)
+        return "[DRY RUN] Implementation skipped."
+
+    cmd = ["claude", "--permission-mode", "bypassPermissions", "--print", prompt]
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True,
+            cwd=project_dir, timeout=600
+        )
+        return result.stdout + (f"\nSTDERR: {result.stderr}" if result.stderr else "")
+    except subprocess.TimeoutExpired:
+        return "[TIMEOUT] Claude implement call timed out after 10 minutes"
+
+
+def run_subprocess(cmd: list, cwd: str, log_file: Path = None,
+                   dry_run: bool = False) -> tuple[int, str]:
+    """Run a shell command, optionally capturing to log file."""
+    if dry_run:
+        print(f"[DRY RUN] Would run: {' '.join(cmd)}", file=sys.stderr)
+        return 0, "[DRY RUN]"
+
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, cwd=cwd, timeout=10800
+        )
+        output = result.stdout + (f"\nSTDERR:\n{result.stderr}" if result.stderr else "")
+        if log_file:
+            log_file.write_text(output)
+        return result.returncode, output
+    except subprocess.TimeoutExpired:
+        msg = "Command timed out after 3 hours"
+        if log_file:
+            log_file.write_text(msg)
+        return -1, msg
+    except OSError as e:
+        msg = f"Failed to run {cmd[0]}: {e}"
+        if log_file:
+            log_file.write_text(msg)
+        return -1, msg
+
+
+# ---------------------------------------------------------------------------
+# Prompt builders
+# ---------------------------------------------------------------------------
+
+def read_prompt(name: str) -> str:
+    path = PROMPTS_DIR / name
+    return path.read_text() if path.exists() else f"[{name} not found]"
+
+
+def build_analyze_prompt(run_result: dict, program_md: str, recent_lessons: list) -> str:
+    lessons_str = ""
+    if recent_lessons:
+        lessons_str = "\n\nRecent lessons from past sessions:\n" + "\n".join(
+            f"- [{l.get('category')}] {l.get('summary', '')} (decision: {l.get('decision')})"
+            for l in recent_lessons[-10:]
+        )
+
+    return f"""{read_prompt('analyze.md')}
+
+## Benchmark Run Results
+```json
+{json.dumps(run_result, indent=2)[:3000]}
+```
+
+## Program Specification (program.md excerpt)
+```
+{program_md[:2000]}
+```
+{lessons_str}
+
+Return ONLY valid JSON. No prose before or after.
+"""
+
+
+def build_decide_prompt(analysis: dict, program_md: str,
+                        consecutive_no_improve: int,
+                        human_steer: str = None) -> str:
+    pressure = ""
+    if consecutive_no_improve >= 2:
+        pressure = f"\n⚠️ NOTE: {consecutive_no_improve} consecutive cycles with no metric improvement. Pivot pressure is HIGH."
+
+    steer_section = ""
+    if human_steer:
+        steer_section = f"\n\n⚡ HUMAN DIRECTION (override agent judgment if conflicting):\n{human_steer}"
+
+    return f"""{read_prompt('decide.md')}
+
+## Analysis Results
+```json
+{json.dumps(analysis, indent=2)[:3000]}
+```
+
+## Program Specification
+```
+{program_md[:1500]}
+```
+{pressure}{steer_section}
+
+Return ONLY valid JSON. No prose before or after.
+"""
+
+
+def build_plan_prompt(analysis: dict, decision: dict, program_md: str,
+                      tool_files: list, human_steer: str = None) -> str:
+    files_str = "\n".join(tool_files[:30])
+
+    steer_section = ""
+    if human_steer:
+        steer_section = f"\n\n⚡ HUMAN DIRECTION (prioritize this):\n{human_steer}"
+
+    return f"""{read_prompt('plan.md')}
+
+## Analysis
+```json
+{json.dumps(analysis, indent=2)[:2000]}
+```
+
+## Decision
+```json
+{json.dumps(decision, indent=2)[:1000]}
+```
+
+## Program Specification
+```
+{program_md[:1000]}
+```
+
+## Current tool source files:
+{files_str}
+{steer_section}
+
+Return ONLY valid JSON. No prose before or after.
+"""
+
+
+def build_implement_prompt(plan: dict, project_dir: str, cycle: int,
+                            research_notes_path: Path = None) -> str:
+    research_notes_section = ""
+    if research_notes_path and research_notes_path.exists():
+        notes = research_notes_path.read_text()[:2000]
+        research_notes_section = f"\n## Reference Papers\n{notes}\n"
+
+    implement_guidance = read_prompt("implement.md")
+
+    return f"""{implement_guidance}
+
+## Research Plan
+```json
+{json.dumps(plan, indent=2)}
+```
+{research_notes_section}
+
+## Target Problem
+{plan.get('target_problem', 'Improve synthesis performance')}
+
+## Approach
+{plan.get('approach', '')}
+
+## Files to Modify
+{json.dumps(plan.get('files_to_modify', []))}
+
+## 4-Phase Instructions
+
+Phase 1 — DESIGN: Write your architecture to {project_dir}/sessions/current/cycle_{cycle:02d}/changes_design.md
+Phase 2 — IMPLEMENT: Make the code changes. Only modify source files (not benchmarks/ or program.md).
+Phase 3 — TEST: Run existing tests. Fix failures (max 3 attempts).
+Phase 4 — REVIEW: Check edge cases and verify changes address: {plan.get('target_problem', '')}
+
+After all phases, commit with: git commit -m "[bottlelab] cycle {cycle}: {plan.get('target_problem', 'improvement')[:60]}"
+"""
+
+
+# ---------------------------------------------------------------------------
+# Telegram helpers
+# ---------------------------------------------------------------------------
+
+def read_telegram_token() -> str | None:
+    """Extract bot token from OpenClaw config."""
+    config_path = Path.home() / ".openclaw" / "openclaw.json"
+    if not config_path.exists():
+        return None
+    try:
+        text = config_path.read_text()
+        # JSON format: "botToken": "..."
+        match = re.search(r'"botToken"\s*:\s*"([^"]{20,})"', text)
+        if match:
+            return match.group(1)
+        # HJSON / unquoted fallback
+        match = re.search(r"botToken:\s*['\"`]?([A-Za-z0-9_:]{20,})['\"`]?", text)
+        return match.group(1) if match else None
+    except OSError:
+        return None
+
+
+def read_stored_chat_id() -> str | None:
+    """Read chat_id from stored file."""
+    chat_id_file = Path.home() / ".openclaw" / "telegram" / "chat_id.txt"
+    if chat_id_file.exists():
+        try:
+            val = chat_id_file.read_text().strip()
+            return val if val else None
+        except OSError:
+            pass
+    return None
+
+
+def detect_chat_id(bot_token: str, timeout_seconds: int = 60) -> str | None:
+    """Auto-detect chat ID from most recent getUpdates, or wait for new message."""
+    try:
+        import requests as req
+        # First try: find any recent message to this bot
+        resp = req.get(
+            f"https://api.telegram.org/bot{bot_token}/getUpdates",
+            params={"limit": 10, "allowed_updates": ["message"]},
+            timeout=15
+        )
+        if resp.status_code == 200:
+            updates = resp.json().get("result", [])
+            if updates:
+                # Use the most recent message's chat
+                last = updates[-1]
+                msg = last.get("message") or last.get("channel_post")
+                if msg:
+                    chat_id = str(msg["chat"]["id"])
+                    print(f"[TELEGRAM] Found chat_id from recent history: {chat_id}", file=sys.stderr)
+                    return chat_id
+
+        # Second try: wait for a new message
+        print(f"[TELEGRAM] No recent chat found. Waiting {timeout_seconds}s for you to send any message to the bot...", file=sys.stderr)
+        offset = 0
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            remaining = int(deadline - time.time())
+            poll_t = min(10, max(1, remaining))
+            try:
+                resp = req.get(
+                    f"https://api.telegram.org/bot{bot_token}/getUpdates",
+                    params={"offset": offset, "timeout": poll_t,
+                            "allowed_updates": ["message"]},
+                    timeout=poll_t + 5
+                )
+                if resp.status_code == 200:
+                    for u in resp.json().get("result", []):
+                        offset = u["update_id"] + 1
+                        msg = u.get("message")
+                        if msg:
+                            chat_id = str(msg["chat"]["id"])
+                            print(f"[TELEGRAM] Detected chat_id: {chat_id}", file=sys.stderr)
+                            return chat_id
+            except Exception:
+                time.sleep(2)
+        return None
+    except Exception as e:
+        print(f"[TELEGRAM] detect_chat_id failed: {e}", file=sys.stderr)
+        return None
+
+
+def save_chat_id(chat_id: str):
+    """Persist chat_id for future runs."""
+    try:
+        chat_id_file = Path.home() / ".openclaw" / "telegram" / "chat_id.txt"
+        chat_id_file.parent.mkdir(parents=True, exist_ok=True)
+        chat_id_file.write_text(chat_id)
+    except OSError:
+        pass
+
+
+def tg_send(bot_token: str, chat_id: str, text: str) -> bool:
+    """Send a Telegram message (plain text, no markdown to avoid parse errors)."""
+    if not bot_token or not chat_id:
+        return False
+    try:
+        import requests as req
+        # Truncate to Telegram's 4096 char limit
+        if len(text) > 4000:
+            text = text[:3997] + "..."
+        resp = req.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json={"chat_id": chat_id, "text": text},
+            timeout=15
+        )
+        return resp.status_code == 200
+    except Exception as e:
+        print(f"[TELEGRAM] Send failed: {e}", file=sys.stderr)
+        return False
+
+
+def tg_ask(bot_token: str, chat_id: str, question: str,
+           timeout_seconds: int = 300) -> str | None:
+    """
+    Send a question via Telegram and wait for a reply.
+    Returns reply text, or None on timeout.
+    """
+    if not bot_token or not chat_id:
+        return None
+    try:
+        import requests as req
+
+        # Get current offset so we only pick up NEW messages
+        resp = req.get(
+            f"https://api.telegram.org/bot{bot_token}/getUpdates",
+            params={"limit": 1, "allowed_updates": ["message"]},
+            timeout=15
+        )
+        updates = resp.json().get("result", []) if resp.status_code == 200 else []
+        offset = (updates[-1]["update_id"] + 1) if updates else 0
+
+        # Send the question
+        tg_send(bot_token, chat_id, question)
+        print(f"[TELEGRAM] Waiting for reply (timeout: {timeout_seconds}s)...", file=sys.stderr)
+
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            remaining = int(deadline - time.time())
+            if remaining <= 0:
+                break
+            poll_t = min(20, remaining)
+            try:
+                resp = req.get(
+                    f"https://api.telegram.org/bot{bot_token}/getUpdates",
+                    params={"offset": offset, "timeout": poll_t,
+                            "allowed_updates": ["message"]},
+                    timeout=poll_t + 5
+                )
+                if resp.status_code == 200:
+                    for u in resp.json().get("result", []):
+                        offset = u["update_id"] + 1
+                        msg = u.get("message", {})
+                        if str(msg.get("chat", {}).get("id", "")) == str(chat_id):
+                            reply = msg.get("text", "").strip()
+                            if reply:
+                                print(f"[TELEGRAM] Got reply: {reply[:80]}", file=sys.stderr)
+                                tg_send(bot_token, chat_id, f"✅ Got it: \"{reply[:100]}\". Proceeding.")
+                                return reply
+            except Exception as e:
+                print(f"[TELEGRAM] Poll error: {e}", file=sys.stderr)
+                time.sleep(3)
+
+        tg_send(bot_token, chat_id, "⏰ No reply received. Proceeding with agent's decision.")
+        return None
+    except Exception as e:
+        print(f"[TELEGRAM] ask failed: {e}", file=sys.stderr)
+        return None
+
+
+def parse_decision_reply(reply: str) -> str | None:
+    """Parse a Telegram reply into a valid decision keyword, or None for free-form."""
+    r = reply.lower().strip()
+    for kw in ("deepen", "next", "pivot", "stop"):
+        if r == kw or r.startswith(kw + " ") or r.startswith(kw + ":"):
+            return kw
+    return None  # free-form: treat as human steering note
+
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(description="Run a BottleLab nightly research session")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--max-hours", type=float, default=10.0)
+    parser.add_argument("--max-cycles", type=int, default=8)
+    parser.add_argument("--session", default=None, help="Session date (default: today)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Simulate without running benchmarks or LLM calls")
+    parser.add_argument("--telegram-chat-id", default=None,
+                        help="Telegram chat ID for notifications and HITL. "
+                             "Auto-detected if omitted.")
+    parser.add_argument("--hitl", choices=["never", "decide", "always"], default="decide",
+                        help="Human-in-the-loop mode: "
+                             "never=notifications only, "
+                             "decide=ask on every DECIDE, "
+                             "always=ask on DECIDE + PLAN (default: decide)")
+    parser.add_argument("--hitl-timeout", type=int, default=300,
+                        help="Seconds to wait for Telegram reply (default: 300)")
+    args = parser.parse_args()
+
+    project_dir = Path(args.project).expanduser().resolve()
+    session_date = args.session or datetime.now().strftime("%Y-%m-%d")
+    session_start = datetime.now()
+
+    if not project_dir.exists():
+        print(json.dumps({"error": f"Project directory not found: {project_dir}"}))
+        sys.exit(1)
+
+    print(f"=== BottleLab Nightly Session: {session_date} ===", file=sys.stderr)
+    print(f"Project: {project_dir}", file=sys.stderr)
+    print(f"Max hours: {args.max_hours}, Max cycles: {args.max_cycles}", file=sys.stderr)
+    print(f"HITL mode: {args.hitl}", file=sys.stderr)
+
+    # ---- Telegram setup ----
+    tg_token = read_telegram_token()
+    tg_chat_id = args.telegram_chat_id or read_stored_chat_id()
+
+    if tg_token and not tg_chat_id and args.hitl != "never":
+        print("[TELEGRAM] No chat_id found. Attempting auto-detect...", file=sys.stderr)
+        tg_chat_id = detect_chat_id(tg_token, timeout_seconds=60)
+        if tg_chat_id:
+            save_chat_id(tg_chat_id)
+
+    tg_enabled = bool(tg_token and tg_chat_id)
+    if tg_enabled:
+        print(f"[TELEGRAM] Enabled (chat_id={tg_chat_id})", file=sys.stderr)
+    else:
+        print("[TELEGRAM] Disabled (no token or chat_id). Running without notifications.", file=sys.stderr)
+
+    def notify(msg: str):
+        if tg_enabled:
+            tg_send(tg_token, tg_chat_id, msg)
+
+    def ask(question: str, timeout: int = None) -> str | None:
+        if not tg_enabled:
+            return None
+        return tg_ask(tg_token, tg_chat_id, question, timeout or args.hitl_timeout)
+
+    # ---- Step 1: Initialize ----
+    print("\n[INIT] Initializing session...", file=sys.stderr)
+    init_code, init_out = run_subprocess(
+        ["python3", str(SKILL_DIR / "bin" / "bottlelab-init"),
+         "--project", str(project_dir), "--session", session_date],
+        cwd=str(project_dir), dry_run=False
+    )
+    if init_code != 0:
+        print(f"Init failed (exit {init_code}): {init_out}", file=sys.stderr)
+
+    try:
+        init_data = json.loads(init_out)
+    except json.JSONDecodeError:
+        init_data = {"recent_lessons": [], "resume_from": None, "cycle": 1}
+
+    recent_lessons = init_data.get("recent_lessons", [])
+    resume_from = init_data.get("resume_from")
+    start_cycle = resume_from if resume_from else 1
+
+    if resume_from:
+        print(f"[INIT] Resuming from cycle {resume_from}", file=sys.stderr)
+
+    # Read program.md
+    program_md_path = project_dir / "program.md"
+    program_md = program_md_path.read_text() if program_md_path.exists() else ""
+
+    # Get tool source files
+    tool_dir = project_dir / "tool"
+    if not tool_dir.exists():
+        for alt in ["lib", "src", "bin"]:
+            if (project_dir / alt).exists():
+                tool_dir = project_dir / alt
+                break
+    tool_files = []
+    if tool_dir.exists():
+        for f in tool_dir.rglob("*"):
+            if f.is_file() and f.suffix in (".ml", ".mli", ".py", ".sh", ".json"):
+                tool_files.append(str(f.relative_to(project_dir)))
+
+    # Announce session start
+    project_name = project_dir.name
+    notify(
+        f"🔬 BottleLab session started\n"
+        f"Project: {project_name} | Session: {session_date}\n"
+        f"Max cycles: {args.max_cycles} | Max hours: {args.max_hours}h\n"
+        f"HITL: {args.hitl} (reply timeout: {args.hitl_timeout}s)\n"
+        f"{'Resuming from cycle ' + str(resume_from) if resume_from else 'Fresh session'}"
+    )
+
+    # Track state
+    consecutive_no_improve = 0
+    prev_solved = None
+    cycles_completed = 0
+    final_decision = None
+
+    # ---- Step 2: Main research loop ----
+    for cycle in range(start_cycle, args.max_cycles + 1):
+        elapsed = (datetime.now() - session_start).total_seconds() / 3600
+        if elapsed > args.max_hours - 1:
+            print(f"\n[LOOP] Time budget exhausted ({elapsed:.1f}h / {args.max_hours}h). Stopping.", file=sys.stderr)
+            notify(f"⏰ Time budget exhausted ({elapsed:.1f}h). Stopping after cycle {cycle - 1}.")
+            break
+
+        print(f"\n{'='*60}", file=sys.stderr)
+        print(f"[CYCLE {cycle:02d}] Starting (elapsed: {elapsed:.1f}h)", file=sys.stderr)
+        notify(f"▶️ Cycle {cycle:02d} starting (elapsed: {elapsed:.1f}h)...")
+
+        # Ensure cycle artifact directory exists
+        cycle_dir = project_dir / "sessions" / session_date / f"cycle_{cycle:02d}"
+        artifacts_dir = cycle_dir / "artifacts"
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        # ---- RUN ----
+        print(f"[CYCLE {cycle:02d}] RUN: executing benchmarks...", file=sys.stderr)
+        run_sh = project_dir / "benchmarks" / "run.sh"
+        collect_sh = project_dir / "benchmarks" / "collect_results.sh"
+
+        run_log = artifacts_dir / "run.log"
+        run_code, run_output = run_subprocess(
+            ["bash", str(run_sh)], cwd=str(project_dir),
+            log_file=run_log, dry_run=args.dry_run
+        )
+
+        run_result = {"raw_log": run_output[:2000], "exit_code": run_code}
+        if collect_sh.exists() and not args.dry_run:
+            cr_code, cr_out = run_subprocess(
+                ["bash", str(collect_sh), "--json"],
+                cwd=str(project_dir), dry_run=False
+            )
+            if cr_code == 0:
+                try:
+                    run_result = json.loads(cr_out)
+                    run_result["raw_log"] = run_output[:500]
+                except json.JSONDecodeError:
+                    run_result["collect_output"] = cr_out[:500]
+
+        if run_code != 0:
+            print(f"[CYCLE {cycle:02d}] Benchmark run failed (exit {run_code})", file=sys.stderr)
+            run_result["run_failed"] = True
+
+        # ---- ANALYZE ----
+        print(f"[CYCLE {cycle:02d}] ANALYZE: analyzing results...", file=sys.stderr)
+        analyze_prompt = build_analyze_prompt(run_result, program_md, recent_lessons)
+        (artifacts_dir / "analyze_prompt.txt").write_text(analyze_prompt)
+
+        mock_analysis = {
+            "overall_metrics": {"solved": 100, "total": 1282, "rate": 0.078},
+            "failure_cases": [{"case_id": "dry_run", "expected": "x", "actual": "y", "category": "timeout"}],
+            "failure_patterns": ["timeout on complex bitvec"],
+            "comparison_vs_baseline": {"delta": 0},
+            "comparison_vs_previous": {"delta": 0},
+            "summary": "[DRY RUN] Mock analysis result"
+        }
+        try:
+            analysis = call_claude_json(
+                analyze_prompt, cwd=str(project_dir),
+                dry_run=args.dry_run, mock_data=mock_analysis
+            )
+            for field in ["overall_metrics", "failure_cases", "failure_patterns", "summary"]:
+                if field not in analysis:
+                    analysis[field] = [] if "cases" in field or "patterns" in field else {}
+        except (ValueError, RuntimeError) as e:
+            print(f"[CYCLE {cycle:02d}] ANALYZE failed: {e}", file=sys.stderr)
+            analysis = mock_analysis
+            analysis["summary"] = f"Analysis failed: {e}"
+
+        (artifacts_dir / "analyze_raw.txt").write_text(json.dumps(analysis, indent=2))
+        metrics = analysis.get("overall_metrics") or {}
+        solved = metrics.get("solved", "?")
+        total = metrics.get("total", "?")
+        summary_short = analysis.get("summary", "")[:120]
+        print(f"[CYCLE {cycle:02d}] ANALYZE: {summary_short}", file=sys.stderr)
+
+        # Notify after ANALYZE
+        patterns = analysis.get("failure_patterns", [])
+        patterns_str = "\n  • " + "\n  • ".join(patterns[:3]) if patterns else ""
+        notify(
+            f"📊 Cycle {cycle:02d} — Benchmark results\n"
+            f"Solved: {solved} / {total}\n"
+            f"Summary: {summary_short}"
+            f"{patterns_str}"
+        )
+
+        # ---- DECIDE ----
+        print(f"[CYCLE {cycle:02d}] DECIDE: making research decision...", file=sys.stderr)
+
+        # Check for human steering before building decide prompt
+        human_steer_decide = None
+        if args.hitl in ("decide", "always") and tg_enabled:
+            steer_q = (
+                f"🧪 Cycle {cycle:02d} — Analysis done.\n"
+                f"Solved: {solved}/{total} | {summary_short}\n\n"
+                f"Top failure patterns:{patterns_str if patterns_str else ' (none)'}\n\n"
+                f"Any direction for the agent before it decides? "
+                f"Reply with guidance text, or reply 'auto' (or just wait {args.hitl_timeout}s) to let the agent decide freely."
+            )
+            reply = ask(steer_q, timeout=args.hitl_timeout)
+            if reply and reply.lower().strip() not in ("auto", ""):
+                human_steer_decide = reply
+                print(f"[CYCLE {cycle:02d}] Human steering for DECIDE: {human_steer_decide[:80]}", file=sys.stderr)
+
+        decide_prompt = build_decide_prompt(
+            analysis, program_md, consecutive_no_improve, human_steer_decide
+        )
+        (artifacts_dir / "decide_prompt.txt").write_text(decide_prompt)
+
+        mock_decision = {
+            "evidence_for_continuing": "[DRY RUN]",
+            "evidence_for_stopping": "[DRY RUN]",
+            "alternative_approaches": ["Try different mutation strategy"],
+            "decision": "deepen",
+            "reasoning": "[DRY RUN] Mock decision",
+            "next_focus": "improve stochastic search"
+        }
+        try:
+            decision = call_claude_json(
+                decide_prompt, cwd=str(project_dir),
+                dry_run=args.dry_run, mock_data=mock_decision
+            )
+            dec_val = decision.get("decision", "deepen")
+            if dec_val not in ("deepen", "next", "pivot", "stop"):
+                print(f"[CYCLE {cycle:02d}] Unknown decision '{dec_val}', defaulting to 'deepen'", file=sys.stderr)
+                decision["decision"] = "deepen"
+        except (ValueError, RuntimeError) as e:
+            print(f"[CYCLE {cycle:02d}] DECIDE failed: {e}", file=sys.stderr)
+            decision = mock_decision
+
+        (artifacts_dir / "decide_raw.txt").write_text(json.dumps(decision, indent=2))
+        final_decision = decision.get("decision")
+        reasoning = decision.get("reasoning", "")[:200]
+        next_focus = decision.get("next_focus", "")[:100]
+        alts = decision.get("alternative_approaches", [])
+
+        print(f"[CYCLE {cycle:02d}] DECIDE: {final_decision} — {reasoning[:80]}", file=sys.stderr)
+
+        # Notify DECIDE result + optionally ask for override
+        decide_msg = (
+            f"🧠 Cycle {cycle:02d} — Decision: {final_decision.upper()}\n"
+            f"Reasoning: {reasoning}\n"
+            f"Next focus: {next_focus}"
+        )
+        if alts:
+            decide_msg += "\nAlternatives: " + "; ".join(alts[:3])
+
+        if args.hitl in ("decide", "always") and tg_enabled:
+            # Always ask for override on DECIDE
+            override_q = (
+                f"{decide_msg}\n\n"
+                f"Accept this decision, or override?\n"
+                f"• Reply 'yes' or wait {args.hitl_timeout}s to accept\n"
+                f"• Reply 'deepen', 'next', 'pivot', or 'stop' to change decision\n"
+                f"• Reply any other text to give the agent a steering note for PLAN"
+            )
+            reply = ask(override_q, timeout=args.hitl_timeout)
+            if reply:
+                kw = parse_decision_reply(reply)
+                if kw:
+                    print(f"[CYCLE {cycle:02d}] Human overrode decision: {kw}", file=sys.stderr)
+                    decision["decision"] = kw
+                    decision["human_override"] = reply
+                    final_decision = kw
+                elif reply.lower().strip() not in ("yes", "y", "ok", "auto"):
+                    # Free-form: treat as steering note for PLAN
+                    decision["human_plan_steer"] = reply
+                    print(f"[CYCLE {cycle:02d}] Human steering note for PLAN: {reply[:80]}", file=sys.stderr)
+                    notify(f"✅ Noted for PLAN: \"{reply[:100]}\"")
+        else:
+            notify(decide_msg)
+
+        if final_decision == "stop":
+            print(f"[CYCLE {cycle:02d}] Agent decided to stop.", file=sys.stderr)
+            notify(f"🛑 Cycle {cycle:02d}: Agent decided to stop. Generating report...")
+            _record_cycle(project_dir, session_date, cycle, run_result, analysis, decision,
+                          {"description": "Session stopped by agent decision"})
+            cycles_completed += 1
+            break
+
+        # ---- PLAN ----
+        human_steer_plan = decision.get("human_plan_steer")
+        print(f"[CYCLE {cycle:02d}] PLAN: planning code changes...", file=sys.stderr)
+        plan_prompt = build_plan_prompt(
+            analysis, decision, program_md, tool_files, human_steer_plan
+        )
+        (artifacts_dir / "plan_prompt.txt").write_text(plan_prompt)
+
+        mock_plan = {
+            "target_problem": "Improve bitvec synthesis performance",
+            "approach": "Add new inference rules for common patterns",
+            "files_to_modify": ["lib/inference.ml"],
+            "changes_description": "[DRY RUN] Mock plan",
+            "expected_impact": "~10 more solved",
+            "needs_literature": False,
+            "literature_query": ""
+        }
+        try:
+            plan = call_claude_json(
+                plan_prompt, cwd=str(project_dir),
+                dry_run=args.dry_run, mock_data=mock_plan
+            )
+        except (ValueError, RuntimeError) as e:
+            print(f"[CYCLE {cycle:02d}] PLAN failed: {e}", file=sys.stderr)
+            plan = mock_plan
+
+        (artifacts_dir / "plan_raw.txt").write_text(json.dumps(plan, indent=2))
+        target = plan.get('target_problem', '')
+        approach = plan.get('approach', '')[:150]
+        files = plan.get('files_to_modify', [])
+        impact = plan.get('expected_impact', '')
+        print(f"[CYCLE {cycle:02d}] PLAN: {target}", file=sys.stderr)
+
+        # Notify PLAN + ask for go/no-go if hitl=always
+        skip_implement = False
+        plan_msg = (
+            f"📋 Cycle {cycle:02d} — Plan\n"
+            f"Target: {target}\n"
+            f"Approach: {approach}\n"
+            f"Files: {', '.join(files[:5])}\n"
+            f"Expected impact: {impact}"
+        )
+
+        if args.hitl == "always" and tg_enabled:
+            plan_q = (
+                f"{plan_msg}\n\n"
+                f"Proceed with implementation?\n"
+                f"• Reply 'yes' or wait {args.hitl_timeout}s to proceed\n"
+                f"• Reply 'no' to skip IMPLEMENT this cycle\n"
+                f"• Reply any other text to redirect the implementation"
+            )
+            reply = ask(plan_q, timeout=args.hitl_timeout)
+            if reply:
+                r = reply.lower().strip()
+                if r == "no":
+                    skip_implement = True
+                    notify("⏭️ Skipping IMPLEMENT this cycle per your instruction.")
+                    print(f"[CYCLE {cycle:02d}] Human rejected plan. Skipping IMPLEMENT.", file=sys.stderr)
+                elif r not in ("yes", "y", "ok", "auto"):
+                    # Treat as override direction — rebuild plan with new steering
+                    plan["human_implement_note"] = reply
+                    notify(f"✅ Implementation note noted: \"{reply[:80]}\"")
+        else:
+            notify(plan_msg)
+
+        # ---- SEARCH (conditional) ----
+        research_notes_path = None
+        if plan.get("needs_literature") and plan.get("literature_query"):
+            print(f"[CYCLE {cycle:02d}] SEARCH: {plan['literature_query']}", file=sys.stderr)
+            research_notes_path = cycle_dir / "research_notes.md"
+            search_code, search_out = run_subprocess(
+                ["python3", str(SKILL_DIR / "bin" / "bottlelab-search"),
+                 "--query", plan["literature_query"],
+                 "--max", "3", "--format", "json",
+                 "--save", str(research_notes_path)],
+                cwd=str(project_dir), dry_run=args.dry_run
+            )
+            if search_code != 0:
+                print(f"[CYCLE {cycle:02d}] SEARCH failed (non-fatal)", file=sys.stderr)
+
+        # ---- IMPLEMENT ----
+        if not skip_implement:
+            print(f"[CYCLE {cycle:02d}] IMPLEMENT: running Claude Code...", file=sys.stderr)
+            notify(f"⚙️ Cycle {cycle:02d} — IMPLEMENT starting...")
+
+            implement_prompt = build_implement_prompt(
+                plan, str(project_dir), cycle, research_notes_path
+            )
+            # Append human implementation note if any
+            if plan.get("human_implement_note"):
+                implement_prompt += f"\n\n## Human Note\n{plan['human_implement_note']}"
+
+            (artifacts_dir / "implement_prompt.txt").write_text(implement_prompt)
+            implement_log = artifacts_dir / "implement.log"
+
+            implement_output = call_claude_implement(
+                implement_prompt, str(project_dir), dry_run=args.dry_run
+            )
+            implement_log.write_text(implement_output)
+            print(f"[CYCLE {cycle:02d}] IMPLEMENT: done ({len(implement_output)} chars logged)", file=sys.stderr)
+            notify(f"✅ Cycle {cycle:02d} — IMPLEMENT done.")
+        else:
+            implement_log = artifacts_dir / "implement.log"
+            implement_log.write_text("[SKIPPED] Human rejected plan.")
+
+        # ---- RECORD ----
+        changes = {
+            "description": plan.get("changes_description", ""),
+            "files_modified": plan.get("files_to_modify", []),
+            "implement_log_path": str(implement_log),
+            "skipped": skip_implement,
+        }
+
+        current_solved = (analysis.get("overall_metrics") or {}).get("solved")
+        if current_solved is not None and prev_solved is not None:
+            if current_solved <= prev_solved:
+                consecutive_no_improve += 1
+            else:
+                consecutive_no_improve = 0
+        prev_solved = current_solved
+
+        _record_cycle(project_dir, session_date, cycle, run_result, analysis, decision, changes)
+        cycles_completed += 1
+        print(f"[CYCLE {cycle:02d}] Recorded. consecutive_no_improve={consecutive_no_improve}", file=sys.stderr)
+
+    # ---- Step 3: Morning Report ----
+    print("\n[REPORT] Generating morning report...", file=sys.stderr)
+    _, report_output = run_subprocess(
+        ["python3", str(SKILL_DIR / "bin" / "bottlelab-report"),
+         "--project", str(project_dir), "--session", session_date],
+        cwd=str(project_dir), dry_run=args.dry_run
+    )
+    report_path = project_dir / "sessions" / session_date / "morning_report.md"
+
+    elapsed_total = (datetime.now() - session_start).total_seconds() / 3600
+    summary = {
+        "session": session_date,
+        "cycles_completed": cycles_completed,
+        "final_decision": final_decision,
+        "elapsed_hours": round(elapsed_total, 2),
+        "report_path": str(report_path),
+    }
+    print(f"\n[DONE] {json.dumps(summary)}", file=sys.stderr)
+
+    # Send Morning Report via Telegram
+    if report_path.exists() and not args.dry_run:
+        report_text = report_path.read_text()
+        # Send full report (tg_send handles truncation)
+        notify(f"🌅 Morning Report\n\n{report_text}")
+    else:
+        notify(
+            f"🌅 Session complete\n"
+            f"Cycles: {cycles_completed} | Time: {elapsed_total:.1f}h\n"
+            f"Final decision: {final_decision or 'N/A'}\n"
+            f"Report: {report_path}"
+        )
+
+    print(json.dumps(summary))
+
+
+def _record_cycle(project_dir: Path, session: str, cycle: int,
+                  run_result: dict, analysis: dict, decision: dict, changes: dict):
+    """Call bottlelab-record as a subprocess."""
+    cmd = [
+        "python3", str(SKILL_DIR / "bin" / "bottlelab-record"),
+        "--project", str(project_dir),
+        "--session", session,
+        "--cycle", str(cycle),
+        "--run-result", json.dumps(run_result),
+        "--analysis", json.dumps(analysis),
+        "--decision", json.dumps(decision),
+        "--changes", json.dumps(changes),
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            print(f"[RECORD] Warning: record failed: {result.stdout} {result.stderr}", file=sys.stderr)
+        else:
+            print(f"[RECORD] Cycle {cycle} recorded.", file=sys.stderr)
+    except subprocess.SubprocessError as e:
+        print(f"[RECORD] Error: {e}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

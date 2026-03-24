@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""bottlelab-init: Initialize a BottleLab research session."""
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+
+def load_recent_lessons(project_dir: Path, days: int = 30) -> list:
+    lessons_file = project_dir / "lessons" / "lessons.jsonl"
+    if not lessons_file.exists():
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    lessons = []
+    try:
+        with open(lessons_file) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    ts = rec.get("timestamp", "")
+                    if ts:
+                        rec_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                        if rec_dt >= cutoff:
+                            lessons.append(rec)
+                    else:
+                        lessons.append(rec)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+    except OSError as e:
+        print(f"Warning: could not read lessons: {e}", file=sys.stderr)
+    return lessons
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Initialize a BottleLab research session")
+    parser.add_argument("--project", required=True, help="Path to the research project directory")
+    parser.add_argument("--session", default=None, help="Session date (YYYY-MM-DD), defaults to today")
+    args = parser.parse_args()
+
+    project_dir = Path(args.project).expanduser().resolve()
+    session_date = args.session or datetime.now().strftime("%Y-%m-%d")
+
+    # Verify project structure
+    program_md = project_dir / "program.md"
+    if not program_md.exists():
+        print(json.dumps({"error": f"program.md not found in {project_dir}"}))
+        sys.exit(1)
+
+    run_sh = project_dir / "benchmarks" / "run.sh"
+    if not run_sh.exists():
+        print(f"Warning: benchmarks/run.sh not found", file=sys.stderr)
+    elif not os.access(run_sh, os.X_OK):
+        print(f"Warning: benchmarks/run.sh is not executable", file=sys.stderr)
+
+    # Create session directory
+    sessions_dir = project_dir / "sessions"
+    session_dir = sessions_dir / session_date
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create/update symlink sessions/current -> sessions/<date>
+    current_link = sessions_dir / "current"
+    if current_link.is_symlink():
+        current_link.unlink()
+    current_link.symlink_to(session_date)
+
+    # Check for checkpoint (resume support)
+    checkpoint_file = session_dir / "checkpoint.json"
+    resume_from = None
+    if checkpoint_file.exists():
+        try:
+            with open(checkpoint_file) as f:
+                cp = json.load(f)
+            last_cycle = cp.get("cycle", 0)
+            last_step = cp.get("last_completed_step", "")
+            if last_step == "record":
+                resume_from = last_cycle + 1
+                print(f"Checkpoint found: resuming from cycle {resume_from}", file=sys.stderr)
+            else:
+                resume_from = last_cycle
+                print(f"Checkpoint found: partial cycle {last_cycle}, resuming from step after {last_step}", file=sys.stderr)
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"Warning: could not read checkpoint: {e}", file=sys.stderr)
+
+    # Load recent lessons
+    recent_lessons = load_recent_lessons(project_dir)
+
+    # Determine cycle number
+    existing_cycles = sorted(session_dir.glob("cycle_*"))
+    next_cycle = len(existing_cycles) + 1
+
+    # Read program.md summary (first 500 chars)
+    try:
+        program_summary = program_md.read_text()[:500]
+    except OSError:
+        program_summary = ""
+
+    context = {
+        "project_dir": str(project_dir),
+        "session": session_date,
+        "program_summary": program_summary,
+        "has_run_sh": run_sh.exists(),
+        "existing_cycles": len(existing_cycles),
+    }
+
+    # Write context.json
+    context_file = session_dir / "context.json"
+    full_context = {
+        "project": str(project_dir.name),
+        "session": session_date,
+        "cycle": resume_from or next_cycle,
+        "context": context,
+        "recent_lessons": recent_lessons,
+        "resume_from": resume_from,
+    }
+    with open(context_file, "w") as f:
+        json.dump(full_context, f, indent=2)
+
+    print(json.dumps(full_context))
+
+
+if __name__ == "__main__":
+    main()

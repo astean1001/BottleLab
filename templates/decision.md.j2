@@ -1,0 +1,27 @@
+# Decision — Cycle {{ cycle:02d }}
+**Session:** {{ session }} | **Timestamp:** {{ timestamp }}
+
+## Decision: `{{ decision }}`
+
+## Reasoning
+{{ reasoning }}
+
+## Evidence For Continuing
+{{ evidence_for_continuing }}
+
+## Evidence For Stopping
+{{ evidence_for_stopping }}
+
+## Alternative Approaches Considered
+{% if alternative_approaches %}
+{% for alt in alternative_approaches %}
+- {{ alt }}
+{% endfor %}
+{% else %}
+None listed.
+{% endif %}
+
+{% if next_focus %}
+## Next Focus
+{{ next_focus }}
+{% endif %}

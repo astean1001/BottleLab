@@ -1,0 +1,19 @@
+# Changes — Cycle {{ cycle:02d }}
+**Session:** {{ session }} | **Timestamp:** {{ timestamp }}
+
+## Description
+{{ description | default('No description provided.') }}
+
+## Files Modified
+{% if files_modified %}
+{% for f in files_modified %}
+- `{{ f }}`
+{% endfor %}
+{% else %}
+No files listed.
+{% endif %}
+
+{% if implement_log_path %}
+## Implementation Log
+See: `{{ implement_log_path }}`
+{% endif %}
